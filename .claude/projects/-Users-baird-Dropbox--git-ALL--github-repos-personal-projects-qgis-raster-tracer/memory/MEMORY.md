@@ -1,0 +1,2 @@
+- [User profile](user_profile.md) — GitHub: bairdlangenbrunner, macOS, PyQGIS beginner, digitizing historical maps
+- [Plugin architecture](project_architecture.md) — Architecture decisions, core loop design, and phased build plan

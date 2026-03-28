@@ -1,0 +1,17 @@
+[general]
+name=Raster Tracer
+qgisMinimumVersion=3.16
+description=Semi-automatic digitizing of linear features on raster maps
+version=0.1.0
+author=Baird Langenbrunner
+email=
+about=A QGIS plugin for tracing linear features (pipelines, roads, boundaries) on historical and scanned raster maps. Click two points and the plugin finds the least-cost path along the target color between them.
+tracker=https://github.com/bairdlangenbrunner/qgis-raster-tracer/issues
+repository=https://github.com/bairdlangenbrunner/qgis-raster-tracer
+hasProcessingProvider=no
+tags=raster,digitizing,tracing,historical maps,pipelines,infrastructure
+homepage=https://github.com/bairdlangenbrunner/qgis-raster-tracer
+category=Vector
+icon=icons/icon.png
+experimental=True
+deprecated=False
