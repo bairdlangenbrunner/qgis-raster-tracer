@@ -10,7 +10,13 @@ from qgis.core import (
 )
 from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand
 
-from .cost_raster import build_cost_grid
+from .cost_raster import (
+    blend_target_color,
+    build_cost_grid,
+    map_to_layer_pixel,
+    pixel_to_layer_map,
+    sample_layer_color,
+)
 from .pathfinder import find_path
 
 
@@ -57,40 +63,12 @@ class TracerMapTool(QgsMapToolEmitPoint):
     def _map_to_pixel(self, map_point, raster_layer):
         """Convert a map coordinate (project CRS) to raster pixel (row, col)."""
         transform = self._project_to_raster_transform(raster_layer)
-        raster_point = transform.transform(map_point)
-
-        extent = raster_layer.extent()
-        if not extent.contains(raster_point):
-            return None
-
-        width = raster_layer.width()
-        height = raster_layer.height()
-        if width <= 0 or height <= 0:
-            raise ValueError("Selected raster layer has invalid dimensions.")
-
-        x_res = extent.width() / width
-        y_res = extent.height() / height
-
-        col = int((raster_point.x() - extent.xMinimum()) / x_res)
-        row = int((extent.yMaximum() - raster_point.y()) / y_res)
-
-        # Clamp to valid range
-        col = max(0, min(col, width - 1))
-        row = max(0, min(row, height - 1))
-        return (row, col)
+        layer_point = transform.transform(map_point)
+        return map_to_layer_pixel(layer_point, raster_layer)
 
     def _pixel_to_map(self, row, col, raster_layer):
         """Convert raster pixel (row, col) to map coordinate (project CRS)."""
-        extent = raster_layer.extent()
-        width = raster_layer.width()
-        height = raster_layer.height()
-        x_res = extent.width() / width
-        y_res = extent.height() / height
-
-        x = extent.xMinimum() + (col + 0.5) * x_res
-        y = extent.yMaximum() - (row + 0.5) * y_res
-        raster_point = QgsPointXY(x, y)
-
+        raster_point = pixel_to_layer_map(row, col, raster_layer)
         transform = self._raster_to_project_transform(raster_layer)
         return transform.transform(raster_point)
 
@@ -153,10 +131,15 @@ class TracerMapTool(QgsMapToolEmitPoint):
             return
 
         # Subsequent click — trace from last anchor to here
-        target_color = self.dock.get_trace_color()
+        manual_target_color = self.dock.get_trace_color()
         tolerance = self.dock.get_tolerance()
 
         try:
+            start_color = sample_layer_color(raster_layer, self.last_anchor_pixel)
+            end_color = sample_layer_color(raster_layer, pixel)
+            target_color = blend_target_color(
+                manual_target_color, start_color, end_color
+            )
             cost, local_start, local_end, offset = build_cost_grid(
                 raster_layer, self.last_anchor_pixel, pixel, target_color, tolerance
             )

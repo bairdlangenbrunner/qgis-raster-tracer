@@ -6,6 +6,8 @@ from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import QDockWidget
 from qgis.core import QgsMapLayerProxyModel
 
+from .cost_raster import is_traceable_layer
+
 UI_FILE = os.path.join(os.path.dirname(__file__), "linetracer_dock.ui")
 DockWidgetBase, _ = uic.loadUiType(UI_FILE)
 
@@ -17,8 +19,8 @@ class LineTracerDockWidget(QDockWidget, DockWidgetBase):
         super().__init__(parent)
         self.setupUi(self)
 
-        # Filter layer combos
-        self.rasterLayerCombo.setFilters(QgsMapLayerProxyModel.RasterLayer)
+        # Leave the raster combo unfiltered so plugin layers like Freehand
+        # Raster Georeferencer remain selectable; validity is checked later.
         self.vectorLayerCombo.setFilters(QgsMapLayerProxyModel.LineLayer)
 
         # Default trace colour: black (good for most scanned maps)
@@ -35,7 +37,10 @@ class LineTracerDockWidget(QDockWidget, DockWidgetBase):
     # ------------------------------------------------------------------
 
     def get_raster_layer(self):
-        return self.rasterLayerCombo.currentLayer()
+        layer = self.rasterLayerCombo.currentLayer()
+        if is_traceable_layer(layer):
+            return layer
+        return None
 
     def get_vector_layer(self):
         return self.vectorLayerCombo.currentLayer()
