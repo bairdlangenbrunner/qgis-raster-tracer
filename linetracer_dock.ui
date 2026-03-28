@@ -32,29 +32,6 @@
      <widget class="QgsMapLayerComboBox" name="vectorLayerCombo"/>
     </item>
 
-    <!-- Trace Colour -->
-    <item>
-     <layout class="QHBoxLayout" name="colorLayout">
-      <item>
-       <widget class="QLabel" name="labelColor">
-        <property name="text">
-         <string>Trace Color</string>
-        </property>
-       </widget>
-      </item>
-      <item>
-       <widget class="QgsColorButton" name="colorButton">
-        <property name="minimumSize">
-         <size>
-          <width>80</width>
-          <height>26</height>
-         </size>
-        </property>
-       </widget>
-      </item>
-     </layout>
-    </item>
-
     <!-- Tolerance -->
     <item>
      <layout class="QHBoxLayout" name="toleranceLayout">
@@ -85,6 +62,241 @@
        <widget class="QLabel" name="toleranceValue">
         <property name="text">
          <string>20</string>
+        </property>
+        <property name="minimumSize">
+         <size>
+          <width>30</width>
+          <height>0</height>
+         </size>
+        </property>
+        <property name="alignment">
+         <set>Qt::AlignRight|Qt::AlignVCenter</set>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </item>
+
+    <item>
+     <layout class="QHBoxLayout" name="modeLayout">
+      <item>
+       <widget class="QLabel" name="labelMode">
+        <property name="text">
+         <string>Trace Mode</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QComboBox" name="modeCombo"/>
+      </item>
+     </layout>
+    </item>
+
+    <item>
+     <layout class="QHBoxLayout" name="corridorLayout">
+      <item>
+       <widget class="QLabel" name="labelCorridor">
+        <property name="text">
+         <string>Corridor</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QSlider" name="corridorSlider">
+        <property name="minimum">
+         <number>10</number>
+        </property>
+        <property name="maximum">
+         <number>200</number>
+        </property>
+        <property name="value">
+         <number>60</number>
+        </property>
+        <property name="orientation">
+         <enum>Qt::Horizontal</enum>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="corridorValue">
+        <property name="text">
+         <string>60</string>
+        </property>
+        <property name="minimumSize">
+         <size>
+          <width>30</width>
+          <height>0</height>
+         </size>
+        </property>
+        <property name="alignment">
+         <set>Qt::AlignRight|Qt::AlignVCenter</set>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </item>
+
+    <item>
+     <layout class="QHBoxLayout" name="lineWidthLayout">
+      <item>
+       <widget class="QLabel" name="labelLineWidth">
+        <property name="text">
+         <string>Line Width</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QSlider" name="lineWidthSlider">
+        <property name="minimum">
+         <number>1</number>
+        </property>
+        <property name="maximum">
+         <number>20</number>
+        </property>
+        <property name="value">
+         <number>8</number>
+        </property>
+        <property name="orientation">
+         <enum>Qt::Horizontal</enum>
+        </property>
+      </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="lineWidthValue">
+        <property name="text">
+         <string>8</string>
+        </property>
+        <property name="minimumSize">
+         <size>
+          <width>30</width>
+          <height>0</height>
+         </size>
+        </property>
+        <property name="alignment">
+         <set>Qt::AlignRight|Qt::AlignVCenter</set>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </item>
+
+    <item>
+     <layout class="QHBoxLayout" name="gapLayout">
+      <item>
+       <widget class="QLabel" name="labelGap">
+        <property name="text">
+         <string>Gap Closure</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QSlider" name="gapSlider">
+        <property name="minimum">
+         <number>0</number>
+        </property>
+        <property name="maximum">
+         <number>12</number>
+        </property>
+        <property name="value">
+         <number>4</number>
+        </property>
+        <property name="orientation">
+         <enum>Qt::Horizontal</enum>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="gapValue">
+        <property name="text">
+         <string>4</string>
+        </property>
+        <property name="minimumSize">
+         <size>
+          <width>30</width>
+          <height>0</height>
+         </size>
+        </property>
+        <property name="alignment">
+         <set>Qt::AlignRight|Qt::AlignVCenter</set>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </item>
+
+    <item>
+     <layout class="QHBoxLayout" name="holeLayout">
+      <item>
+       <widget class="QLabel" name="labelHole">
+        <property name="text">
+         <string>Hole Size</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QSlider" name="holeSlider">
+        <property name="minimum">
+         <number>0</number>
+        </property>
+        <property name="maximum">
+         <number>12</number>
+        </property>
+        <property name="value">
+         <number>4</number>
+        </property>
+        <property name="orientation">
+         <enum>Qt::Horizontal</enum>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="holeValue">
+        <property name="text">
+         <string>4</string>
+        </property>
+        <property name="minimumSize">
+         <size>
+          <width>30</width>
+          <height>0</height>
+         </size>
+        </property>
+        <property name="alignment">
+         <set>Qt::AlignRight|Qt::AlignVCenter</set>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </item>
+
+    <item>
+     <layout class="QHBoxLayout" name="simplifyLayout">
+      <item>
+       <widget class="QLabel" name="labelSimplify">
+        <property name="text">
+         <string>Simplify</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QSlider" name="simplifySlider">
+        <property name="minimum">
+         <number>0</number>
+        </property>
+        <property name="maximum">
+         <number>50</number>
+        </property>
+        <property name="value">
+         <number>10</number>
+        </property>
+        <property name="orientation">
+         <enum>Qt::Horizontal</enum>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="simplifyValue">
+        <property name="text">
+         <string>10</string>
         </property>
         <property name="minimumSize">
          <size>
@@ -139,11 +351,6 @@
   <customwidget>
    <class>QgsMapLayerComboBox</class>
    <extends>QComboBox</extends>
-   <header>qgis.gui</header>
-  </customwidget>
-  <customwidget>
-   <class>QgsColorButton</class>
-   <extends>QPushButton</extends>
    <header>qgis.gui</header>
   </customwidget>
  </customwidgets>

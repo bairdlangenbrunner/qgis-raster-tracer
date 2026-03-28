@@ -11,11 +11,9 @@ from qgis.core import (
 from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand
 
 from .cost_raster import (
-    blend_target_color,
     build_cost_grid,
     map_to_layer_pixel,
     pixel_to_layer_map,
-    sample_layer_color,
 )
 from .pathfinder import find_path
 
@@ -131,17 +129,23 @@ class TracerMapTool(QgsMapToolEmitPoint):
             return
 
         # Subsequent click — trace from last anchor to here
-        manual_target_color = self.dock.get_trace_color()
         tolerance = self.dock.get_tolerance()
+        trace_settings = {
+            "mode": self.dock.get_trace_mode(),
+            "corridor_width": self.dock.get_corridor_width(),
+            "line_width": self.dock.get_line_width(),
+            "gap_closure": self.dock.get_gap_closure(),
+            "hole_size": self.dock.get_hole_size(),
+        }
 
         try:
-            start_color = sample_layer_color(raster_layer, self.last_anchor_pixel)
-            end_color = sample_layer_color(raster_layer, pixel)
-            target_color = blend_target_color(
-                manual_target_color, start_color, end_color
-            )
             cost, local_start, local_end, offset = build_cost_grid(
-                raster_layer, self.last_anchor_pixel, pixel, target_color, tolerance
+                raster_layer,
+                self.last_anchor_pixel,
+                pixel,
+                None,
+                tolerance,
+                settings=trace_settings,
             )
             path = find_path(cost, local_start, local_end)
         except Exception as exc:
@@ -206,6 +210,21 @@ class TracerMapTool(QgsMapToolEmitPoint):
             return
 
         geom = QgsGeometry.fromPolylineXY(self.path_points)
+
+        # Simplify to reduce vertex count (Douglas-Peucker)
+        simplify_px = self.dock.get_simplify_tolerance()
+        if simplify_px > 0:
+            raster_layer = self.dock.get_raster_layer()
+            if raster_layer and raster_layer.width() > 0:
+                # Convert pixel tolerance to map units
+                extent = raster_layer.extent()
+                px_size = extent.width() / raster_layer.width()
+                map_tolerance = simplify_px * px_size
+            else:
+                map_tolerance = simplify_px * 1.0
+            simplified = geom.simplify(map_tolerance)
+            if simplified and not simplified.isEmpty():
+                geom = simplified
 
         # Wrap in multi if the layer expects it
         if QgsWkbTypes.isMultiType(vector_layer.wkbType()):
