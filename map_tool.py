@@ -129,13 +129,11 @@ class TracerMapTool(QgsMapToolEmitPoint):
             return
 
         # Subsequent click — trace from last anchor to here
+        target_color = self.dock.get_trace_color()
         tolerance = self.dock.get_tolerance()
         trace_settings = {
-            "mode": self.dock.get_trace_mode(),
-            "corridor_width": self.dock.get_corridor_width(),
-            "line_width": self.dock.get_line_width(),
+            "auto_dark_line": self.dock.get_auto_dark_line(),
             "gap_closure": self.dock.get_gap_closure(),
-            "hole_size": self.dock.get_hole_size(),
         }
 
         try:
@@ -143,7 +141,7 @@ class TracerMapTool(QgsMapToolEmitPoint):
                 raster_layer,
                 self.last_anchor_pixel,
                 pixel,
-                None,
+                target_color,
                 tolerance,
                 settings=trace_settings,
             )

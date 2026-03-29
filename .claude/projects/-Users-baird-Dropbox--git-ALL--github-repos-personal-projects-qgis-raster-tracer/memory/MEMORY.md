@@ -1,3 +1,0 @@
-- [User profile](user_profile.md) — GitHub: bairdlangenbrunner, macOS, PyQGIS beginner, digitizing historical maps
-- [Plugin architecture](project_architecture.md) — Architecture decisions, core loop design, and phased build plan
-- [Run tests before delivering](feedback_testing.md) — Write and run unit tests for core logic before declaring changes complete

@@ -1,32 +1,289 @@
 import math
+from collections import deque
 
 import numpy as np
-from qgis.core import QgsMapLayer, QgsPointXY, QgsRectangle
+from qgis.core import QgsMapLayer, QgsMessageLog, QgsPointXY, QgsRectangle
+
+# Optional dependencies — graceful fallback if missing
+try:
+    from skimage.morphology import skeletonize as _skeletonize
+
+    HAS_SKIMAGE = True
+except ImportError:
+    HAS_SKIMAGE = False
+
+try:
+    from scipy.ndimage import binary_closing, binary_opening, uniform_filter
+
+    HAS_SCIPY = True
+except ImportError:
+    HAS_SCIPY = False
 
 
 FREEHAND_PLUGIN_LAYER_TYPE = "FreehandRasterGeoreferencerLayer"
-DEFAULT_TRACE_SETTINGS = {
-    "mode": "blurred_scan",
-    "corridor_width": 60,
-    "line_width": 8,
-    "gap_closure": 4,
-    "hole_size": 4,
+
+# Skeleton cache — keyed by (layer_id, target_color_rgb, tolerance)
+_skeleton_cache = {
+    "key": None,
+    "skeleton": None,
+    "foreground": None,
 }
+
+
+# =========================================================================
+# Public API
+# =========================================================================
 
 
 def is_traceable_layer(layer):
     if layer is None:
         return False
-
     if layer.type() == QgsMapLayer.RasterLayer:
         return True
-
     return (
         layer.type() == QgsMapLayer.PluginLayer
         and getattr(layer, "pluginLayerType", lambda: None)()
         == FREEHAND_PLUGIN_LAYER_TYPE
         and getattr(layer, "image", None) is not None
     )
+
+
+def invalidate_cache():
+    """Force skeleton recomputation on next call."""
+    _skeleton_cache["key"] = None
+    _skeleton_cache["skeleton"] = None
+    _skeleton_cache["foreground"] = None
+
+
+def build_cost_grid(
+    raster_layer,
+    pixel_start,
+    pixel_end,
+    target_color,
+    tolerance,
+    padding=100,
+    settings=None,
+):
+    """Build a cost grid for the region between two pixel coordinates.
+
+    Parameters
+    ----------
+    raster_layer : QgsRasterLayer or PluginLayer
+    pixel_start, pixel_end : tuple of (row, col)
+    target_color : QColor
+        The colour to trace.  Used for RGB distance binarization.
+    tolerance : float
+        Value between 0 and 1.  Lower = stricter colour matching.
+    padding : int
+        Extra pixels around the bounding box of the two points.
+    settings : dict, optional
+        Additional parameters: ``gap_closure`` (int, default 3).
+
+    Returns
+    -------
+    cost : numpy.ndarray
+    local_start : tuple of (row, col)
+    local_end : tuple of (row, col)
+    offset : tuple of (row_offset, col_offset)
+    """
+    settings = settings or {}
+    auto_dark_line = bool(settings.get("auto_dark_line", False))
+    gap_closure = int(settings.get("gap_closure", 3))
+
+    # ------------------------------------------------------------------
+    # 1.  Read the windowed RGB data
+    # ------------------------------------------------------------------
+    rgb_window, offset = _read_window_rgb(
+        raster_layer, pixel_start, pixel_end, padding
+    )
+    local_start = (pixel_start[0] - offset[0], pixel_start[1] - offset[1])
+    local_end = (pixel_end[0] - offset[0], pixel_end[1] - offset[1])
+
+    snap_radius = max(padding // 2, 30)
+
+    attempts = _build_attempts(
+        rgb_window,
+        target_color,
+        tolerance,
+        auto_dark_line,
+        local_start,
+        local_end,
+        gap_closure,
+    )
+
+    foreground = np.zeros(rgb_window.shape[:2], dtype=bool)
+    skeleton = foreground.copy()
+    cost = None
+    snapped_start = None
+    snapped_end = None
+
+    for attempt_foreground in attempts:
+        attempt_skeleton = _safe_skeletonize(attempt_foreground)
+        attempt_start, attempt_end, component = _choose_connected_snaps(
+            local_start,
+            local_end,
+            attempt_skeleton,
+            attempt_foreground,
+            snap_radius,
+        )
+        if component is not None:
+            foreground = attempt_foreground & component
+            skeleton = attempt_skeleton & component
+            snapped_start = attempt_start
+            snapped_end = attempt_end
+            cost = _skeleton_cost_grid(skeleton, foreground)
+            break
+
+        if snapped_start is None and attempt_start is not None:
+            foreground = attempt_foreground
+            skeleton = attempt_skeleton
+            snapped_start = attempt_start
+            snapped_end = attempt_end
+
+    # Final fallback: use raw click positions
+    if snapped_start is None:
+        snapped_start = local_start
+    if snapped_end is None:
+        snapped_end = local_end
+
+    # If the strict skeleton passes did not produce a connected component,
+    # fall back to a softer darkness-guided corridor cost for blurry scans.
+    if cost is None:
+        cost = _soft_dark_line_cost(
+            rgb_window,
+            local_start,
+            local_end,
+            tolerance,
+            gap_closure,
+        )
+        snapped_start = _snap_to_best_cost(local_start, cost, snap_radius)
+        snapped_end = _snap_to_best_cost(local_end, cost, snap_radius)
+
+        if snapped_start is None:
+            snapped_start = local_start
+        if snapped_end is None:
+            snapped_end = local_end
+
+    return cost, snapped_start, snapped_end, offset
+
+
+def _build_attempts(
+    rgb_window,
+    target_color,
+    tolerance,
+    auto_dark_line,
+    local_start,
+    local_end,
+    gap_closure,
+):
+    """Generate progressively more permissive foreground masks."""
+    base_half_width = _corridor_half_width(local_start, local_end, gap_closure)
+    attempt_params = [
+        (1.0, tolerance, gap_closure),
+        (1.35, min(tolerance + 0.08, 1.0), gap_closure + 1),
+        (1.75, min(tolerance + 0.16, 1.0), gap_closure + 2),
+    ]
+
+    attempts = []
+    for corridor_scale, attempt_tolerance, attempt_gap in attempt_params:
+        if auto_dark_line:
+            foreground = _binarize_dark_line(rgb_window, attempt_tolerance)
+        elif target_color is not None:
+            target_rgb = np.array(
+                [target_color.red(), target_color.green(), target_color.blue()],
+                dtype=np.float64,
+            )
+            threshold = max(attempt_tolerance, 0.01) * 255.0
+            foreground = _binarize(rgb_window, target_rgb, threshold)
+        else:
+            foreground = _binarize_dark_line(rgb_window, attempt_tolerance)
+
+        foreground = _morph_cleanup(foreground, attempt_gap)
+        corridor = _make_corridor_mask(
+            foreground.shape,
+            local_start,
+            local_end,
+            half_width=int(round(base_half_width * corridor_scale)),
+        )
+        foreground = foreground & corridor
+        attempts.append(foreground)
+    return attempts
+
+
+def _soft_dark_line_cost(rgb_window, local_start, local_end, tolerance, gap_closure):
+    """Fallback cost grid for blurry lines when the skeleton is disconnected."""
+    gray = _rgb_to_luminance(rgb_window)
+    local_bg = _local_mean(gray, radius=11)
+    local_rgb = _local_mean_rgb(rgb_window.astype(np.float64), radius=11)
+    darkness = np.maximum(local_bg - gray, 0.0)
+    color_delta = np.sqrt(
+        np.sum((local_rgb - rgb_window.astype(np.float64)) ** 2, axis=2)
+    )
+
+    score = darkness + 0.35 * color_delta
+    score = score - np.min(score)
+    max_score = np.max(score)
+    if max_score > 0:
+        score = score / max_score
+
+    corridor = _make_corridor_mask(
+        gray.shape,
+        local_start,
+        local_end,
+        half_width=int(round(_corridor_half_width(local_start, local_end, gap_closure) * 2.2)),
+    )
+
+    tolerance = float(np.clip(tolerance, 0.01, 1.0))
+    # Lower score => higher cost. Keep the corridor traversable but expensive
+    # away from the dark stroke so the path still prefers the visible line.
+    cost = np.full(gray.shape, np.inf, dtype=np.float64)
+    corridor_floor = 0.08 + tolerance * 0.06
+    corridor_score = np.maximum(score[corridor], corridor_floor)
+    cost[corridor] = 1.0 / corridor_score
+    return cost
+
+
+def _snap_to_best_cost(pixel, cost, snap_radius):
+    """Snap to the lowest-cost reachable cell near a pixel."""
+    row, col = pixel
+    rows, cols = cost.shape
+    row = max(0, min(row, rows - 1))
+    col = max(0, min(col, cols - 1))
+
+    if np.isfinite(cost[row, col]):
+        return (row, col)
+
+    max_radius = max(int(round(snap_radius)), 1)
+    best = None
+    best_cost = None
+    best_dist = None
+    for radius in range(1, max_radius + 1):
+        r_lo = max(0, row - radius)
+        r_hi = min(rows - 1, row + radius)
+        c_lo = max(0, col - radius)
+        c_hi = min(cols - 1, col + radius)
+        for rr in range(r_lo, r_hi + 1):
+            for cc in range(c_lo, c_hi + 1):
+                if not np.isfinite(cost[rr, cc]):
+                    continue
+                cell_cost = cost[rr, cc]
+                dist = (rr - row) ** 2 + (cc - col) ** 2
+                if (
+                    best is None
+                    or cell_cost < best_cost
+                    or (cell_cost == best_cost and dist < best_dist)
+                ):
+                    best = (rr, cc)
+                    best_cost = cell_cost
+                    best_dist = dist
+        if best is not None:
+            return best
+    return None
+
+
+# =========================================================================
+# Coordinate conversion helpers  (unchanged)
+# =========================================================================
 
 
 def map_to_layer_pixel(map_point, layer):
@@ -57,18 +314,14 @@ def _map_to_raster_pixel(map_point, raster_layer):
     extent = raster_layer.extent()
     if not extent.contains(map_point):
         return None
-
     width = raster_layer.width()
     height = raster_layer.height()
     if width <= 0 or height <= 0:
         raise ValueError("Selected raster layer has invalid dimensions.")
-
     x_res = extent.width() / width
     y_res = extent.height() / height
-
     col = int((map_point.x() - extent.xMinimum()) / x_res)
     row = int((extent.yMaximum() - map_point.y()) / y_res)
-
     col = max(0, min(col, width - 1))
     row = max(0, min(row, height - 1))
     return (row, col)
@@ -80,7 +333,6 @@ def _raster_pixel_to_map(row, col, raster_layer):
     height = raster_layer.height()
     x_res = extent.width() / width
     y_res = extent.height() / height
-
     x = extent.xMinimum() + (col + 0.5) * x_res
     y = extent.yMaximum() - (row + 0.5) * y_res
     return QgsPointXY(x, y)
@@ -89,20 +341,15 @@ def _raster_pixel_to_map(row, col, raster_layer):
 def _map_to_freehand_pixel(map_point, layer):
     if layer.image is None:
         raise ValueError("Freehand raster image is not initialized.")
-
     dx = map_point.x() - layer.center.x()
     dy = map_point.y() - layer.center.y()
-
     rotation_rad = math.radians(layer.rotation)
     cos_rot = math.cos(rotation_rad)
     sin_rot = math.sin(rotation_rad)
-
     local_x = dx * cos_rot + dy * sin_rot
     local_y = -dx * sin_rot + dy * cos_rot
-
     image_x = local_x / layer.xScale + (layer.image.width() / 2.0)
     image_y = (layer.image.height() / 2.0) - (local_y / layer.yScale)
-
     if (
         image_x < 0
         or image_y < 0
@@ -110,41 +357,147 @@ def _map_to_freehand_pixel(map_point, layer):
         or image_y >= layer.image.height()
     ):
         return None
-
     return (int(image_y), int(image_x))
 
 
 def _freehand_pixel_to_map(row, col, layer):
     image_x = col + 0.5 - (layer.image.width() / 2.0)
     image_y = (layer.image.height() / 2.0) - (row + 0.5)
-
     local_x = image_x * layer.xScale
     local_y = image_y * layer.yScale
-
     rotation_rad = math.radians(layer.rotation)
     cos_rot = math.cos(rotation_rad)
     sin_rot = math.sin(rotation_rad)
-
     map_x = layer.center.x() + (local_x * cos_rot - local_y * sin_rot)
     map_y = layer.center.y() + (local_x * sin_rot + local_y * cos_rot)
     return QgsPointXY(map_x, map_y)
 
 
-def _normalize01(arr):
-    arr = arr.astype(np.float64)
-    arr_min = np.min(arr)
-    arr_max = np.max(arr)
-    if arr_max - arr_min < 1e-9:
-        return np.zeros_like(arr, dtype=np.float64)
-    return (arr - arr_min) / (arr_max - arr_min)
+# =========================================================================
+# New skeleton pipeline
+# =========================================================================
 
 
-def _box_blur(arr, radius):
+def _binarize(rgb, target_rgb, threshold):
+    """Binarize an RGB image by Euclidean colour distance.
+
+    Parameters
+    ----------
+    rgb : ndarray, shape (H, W, 3), float64
+    target_rgb : ndarray, shape (3,), float64
+    threshold : float
+        Maximum Euclidean distance to be considered foreground.
+
+    Returns
+    -------
+    mask : ndarray, shape (H, W), bool
+    """
+    diff = rgb.astype(np.float64) - target_rgb[np.newaxis, np.newaxis, :]
+    dist = np.sqrt(np.sum(diff ** 2, axis=2))
+    return dist <= threshold
+
+
+def _binarize_dark_line(rgb, tolerance):
+    """Detect dark strokes against a lighter local background."""
+    gray = _rgb_to_luminance(rgb)
+    rgb = rgb.astype(np.float64)
+    local_rgb = _local_mean_rgb(rgb, radius=9)
+    local_bg = _local_mean(gray, radius=9)
+    darkness = local_bg - gray
+    color_delta = np.sqrt(np.sum((local_rgb - rgb) ** 2, axis=2))
+
+    tolerance = float(np.clip(tolerance, 0.01, 1.0))
+    darkness_threshold = 4.0 + (1.0 - tolerance) * 18.0
+    color_threshold = 6.0 + (1.0 - tolerance) * 16.0
+
+    # Detect pixels that are darker than their local surround and also stand out
+    # chromatically from the tan map background.
+    global_cap = np.percentile(gray, 82) - tolerance * 20.0
+    dark_mask = (darkness >= darkness_threshold) & (gray <= global_cap)
+    contrast_mask = (
+        (darkness >= darkness_threshold * 0.55)
+        & (color_delta >= color_threshold)
+        & (gray <= np.percentile(gray, 90))
+    )
+    mask = dark_mask | contrast_mask
+
+    if not np.any(mask):
+        fallback_cap = np.percentile(gray, max(5, int(20 * tolerance)))
+        mask = gray <= fallback_cap
+    return mask
+
+
+def _rgb_to_luminance(rgb):
+    """Convert RGB data to perceived luminance."""
+    weights = np.array([0.299, 0.587, 0.114], dtype=np.float64)
+    return np.tensordot(rgb.astype(np.float64), weights, axes=([2], [0]))
+
+
+def _local_mean(gray, radius):
+    """Compute a local mean image for adaptive dark-line detection."""
+    size = max(int(radius) * 2 + 1, 1)
+    if HAS_SCIPY:
+        return uniform_filter(gray.astype(np.float64), size=size, mode="nearest")
+
+    padded = np.pad(gray.astype(np.float64), radius, mode="edge")
+    integral = np.pad(
+        padded, ((1, 0), (1, 0)), mode="constant", constant_values=0.0
+    ).cumsum(axis=0).cumsum(axis=1)
+    total = (
+        integral[size:, size:]
+        - integral[:-size, size:]
+        - integral[size:, :-size]
+        + integral[:-size, :-size]
+    )
+    return total / float(size * size)
+
+
+def _local_mean_rgb(rgb, radius):
+    """Compute a local RGB mean image for adaptive color-contrast detection."""
+    channels = [_local_mean(rgb[:, :, idx], radius) for idx in range(rgb.shape[2])]
+    return np.stack(channels, axis=2)
+
+
+def _morph_cleanup(mask, gap_closure=3):
+    """Clean up a binary mask with closing (bridge gaps) then opening (remove noise).
+
+    Uses scipy.ndimage if available, otherwise a simple box-filter approximation.
+    """
+    if not np.any(mask):
+        return mask
+
+    if HAS_SCIPY:
+        if gap_closure > 0:
+            struct_close = _disk_structuring_element(max(gap_closure, 2))
+            mask = binary_closing(mask, structure=struct_close)
+        struct_open = _disk_structuring_element(1)
+        mask = binary_opening(mask, structure=struct_open)
+        return mask.astype(bool)
+
+    # Fallback: box-filter approximation of morphological ops
+    if gap_closure > 0:
+        # Dilate then erode ≈ closing
+        dilated = _box_filter_threshold(mask, gap_closure, 0.12)
+        mask = _box_filter_threshold(dilated, gap_closure, 0.88)
+    # Open: erode then dilate
+    eroded = _box_filter_threshold(mask, 1, 0.88)
+    mask = _box_filter_threshold(eroded, 1, 0.12)
+    return mask
+
+
+def _disk_structuring_element(radius):
+    """Create a disk-shaped structuring element."""
+    size = 2 * radius + 1
+    y, x = np.ogrid[-radius:radius + 1, -radius:radius + 1]
+    return (x ** 2 + y ** 2) <= radius ** 2
+
+
+def _box_filter_threshold(mask, radius, threshold):
+    """Approximate morphological op: box-blur the mask and threshold."""
     if radius <= 0:
-        return arr.astype(np.float64)
-
-    arr = arr.astype(np.float64)
-    padded = np.pad(arr, ((radius, radius), (radius, radius)), mode="edge")
+        return mask
+    mask_f = mask.astype(np.float64)
+    padded = np.pad(mask_f, radius, mode="edge")
     integral = np.pad(
         padded, ((1, 0), (1, 0)), mode="constant", constant_values=0.0
     ).cumsum(axis=0).cumsum(axis=1)
@@ -155,145 +508,216 @@ def _box_blur(arr, radius):
         - integral[size:, :-size]
         + integral[:-size, :-size]
     )
-    return total / float(size * size)
+    blurred = total / float(size * size)
+    return blurred >= threshold
 
 
-def _build_feature_score(rgb, mode, line_width=8):
-    rgb = rgb.astype(np.float64)
-    r = rgb[:, :, 0]
-    g = rgb[:, :, 1]
-    b = rgb[:, :, 2]
-    gray = 0.299 * r + 0.587 * g + 0.114 * b
+def _safe_skeletonize(mask):
+    """Skeletonize a binary mask, with fallback if skimage is unavailable."""
+    if not np.any(mask):
+        return mask.copy()
 
-    blur_radius = max(4, int(round(line_width * 1.0)))
-    local_mean = _box_blur(gray, blur_radius)
-    dark_contrast = np.clip(local_mean - gray, 0.0, None)
-    light_contrast = np.clip(gray - local_mean, 0.0, None)
-    ink_strength = _normalize01(np.maximum(dark_contrast, light_contrast))
+    if HAS_SKIMAGE:
+        return _skeletonize(mask)
 
-    contrast_source = ink_strength
-    grad_y, grad_x = np.gradient(contrast_source)
-    edge_strength = np.clip(np.hypot(grad_x, grad_y), 0.0, None)
-    edge_strength = _normalize01(edge_strength)
+    # Fallback: use distance-transform medial axis approximation via scipy
+    if HAS_SCIPY:
+        from scipy.ndimage import distance_transform_edt
 
-    dark_signal = 0.75 * _normalize01(dark_contrast) + 0.25 * edge_strength
-    light_signal = 0.75 * _normalize01(light_contrast) + 0.25 * edge_strength
+        dt = distance_transform_edt(mask)
+        # Approximate skeleton: local maxima of distance transform
+        from scipy.ndimage import maximum_filter
 
-    if mode == "dark_foreground":
-        score = dark_signal
-    elif mode == "light_foreground":
-        score = light_signal
-    else:
-        dark_pixels = float(np.count_nonzero(dark_signal > 0.45))
-        light_pixels = float(np.count_nonzero(light_signal > 0.45))
-        if dark_pixels <= light_pixels:
-            score = dark_signal
-        else:
-            score = light_signal
+        local_max = maximum_filter(dt, size=3)
+        skeleton = (dt == local_max) & (dt > 0) & mask
+        return skeleton
 
-    score = 0.8 * score + 0.2 * ink_strength
-    return np.clip(score, 0.0, 1.0)
+    # Last resort: return the mask itself (traces will hug edges, but won't crash)
+    QgsMessageLog.logMessage(
+        "Neither scikit-image nor scipy available — skeleton-based tracing disabled. "
+        "Install scikit-image for best results.",
+        "Raster Tracer",
+    )
+    return mask.copy()
 
 
-def _score_to_cost(score, tolerance):
-    tol = max(tolerance, 0.01)
-    required = 0.15 + (1.0 - tol) * 0.5
+def _skeleton_cost_grid(skeleton, foreground):
+    """Build a cost grid from skeleton and foreground masks.
 
-    on_feature = score >= required
-    cost = np.empty_like(score, dtype=np.float64)
-
-    if np.any(on_feature):
-        match_strength = (score[on_feature] - required) / max(1.0 - required, 0.01)
-        cost[on_feature] = 1.0 + 4.0 * (1.0 - match_strength) ** 2
-    if np.any(~on_feature):
-        miss = (required - score[~on_feature]) / max(required, 0.01)
-        cost[~on_feature] = 30.0 + 4000.0 * miss ** 2
-
-    return np.maximum(cost, 0.001)
+    Skeleton pixels:   cost = 1.0   (strongly preferred)
+    Foreground pixels: cost = 50.0  (can traverse to bridge gaps)
+    Background pixels: cost = inf  (impassable)
+    """
+    cost = np.full(skeleton.shape, np.inf, dtype=np.float64)
+    cost[foreground] = 50.0
+    cost[skeleton] = 1.0
+    return cost
 
 
-def _corridor_penalty(shape, start, end, corridor_width):
+def _corridor_half_width(start, end, gap_closure):
+    """Pick a generous corridor width from click spacing and gap settings."""
+    dr = float(end[0] - start[0])
+    dc = float(end[1] - start[1])
+    segment_len = math.hypot(dr, dc)
+    return int(max(12, min(60, segment_len * 0.12 + gap_closure * 3)))
+
+
+def _make_corridor_mask(shape, start, end, half_width):
+    """Return a pill-shaped mask around the segment from start to end."""
     rows, cols = shape
     rr, cc = np.indices((rows, cols), dtype=np.float64)
+    sr = float(start[0])
+    sc = float(start[1])
+    er = float(end[0])
+    ec = float(end[1])
+    dr = er - sr
+    dc = ec - sc
+    seg_len_sq = dr * dr + dc * dc
 
-    start_row, start_col = start
-    end_row, end_col = end
-    dr = end_row - start_row
-    dc = end_col - start_col
-    length_sq = dr * dr + dc * dc
-    if length_sq <= 1e-6:
-        return np.zeros((rows, cols), dtype=np.float64)
+    if seg_len_sq < 1.0:
+        return ((rr - sr) ** 2 + (cc - sc) ** 2) <= float(half_width ** 2)
 
-    dist = np.abs(
-        dr * (cc - start_col) - dc * (rr - start_row)
-    ) / math.sqrt(length_sq)
-
-    width = max(float(corridor_width), 1.0)
-    penalty = np.zeros((rows, cols), dtype=np.float64)
-    outside = dist > width
-    penalty[outside] = 500.0 * ((dist[outside] - width) / width) ** 2
-    return penalty
-
-
-def _arcscan_foreground_score(score, tolerance, line_width, gap_closure):
-    threshold = 0.10 + (1.0 - max(tolerance, 0.01)) * 0.25
-    mask = (score >= threshold).astype(np.float64)
-
-    if gap_closure > 0:
-        bridge = (_box_blur(mask, gap_closure) >= 0.16).astype(np.float64)
-        mask = np.maximum(mask, bridge)
-
-        fill_radius = max(1, gap_closure // 2)
-        filled = (_box_blur(mask, fill_radius) >= 0.45).astype(np.float64)
-        mask = np.maximum(mask, filled)
-
-    width_radius = max(int(round(line_width / 2.0)), 1)
-    density = _box_blur(mask, width_radius)
-    target_density = min(0.10 + 0.03 * float(line_width), 0.60)
-    width_score = 1.0 - np.clip(
-        (density - target_density) / max(1.0 - target_density, 0.01), 0.0, 1.0
-    )
-
-    return np.clip(mask * (0.75 + 0.25 * width_score), 0.0, 1.0)
+    t = ((rr - sr) * dr + (cc - sc) * dc) / seg_len_sq
+    t = np.clip(t, 0.0, 1.0)
+    proj_r = sr + t * dr
+    proj_c = sc + t * dc
+    dist_sq = (rr - proj_r) ** 2 + (cc - proj_c) ** 2
+    return dist_sq <= float(half_width ** 2)
 
 
-def _arcscan_foreground_mask(score, tolerance, line_width, gap_closure, hole_size):
-    threshold = 0.10 + (1.0 - max(tolerance, 0.01)) * 0.25
-    mask = score >= threshold
+def _candidate_pixels(pixel, mask, snap_radius, limit=24):
+    """Return nearby True pixels sorted by squared distance."""
+    row, col = pixel
+    rows, cols = mask.shape
+    row = max(0, min(row, rows - 1))
+    col = max(0, min(col, cols - 1))
 
-    if gap_closure > 0:
-        bridge = _box_blur(mask.astype(np.float64), gap_closure) >= 0.12
-        mask = np.logical_or(mask, bridge)
+    if mask[row, col]:
+        return [(row, col, 0)]
 
-    if hole_size > 0:
-        hole_fill = _box_blur(mask.astype(np.float64), hole_size) >= 0.40
-        mask = np.logical_or(mask, hole_fill)
+    max_radius = max(int(round(snap_radius)), 1)
+    candidates = []
+    for radius in range(1, max_radius + 1):
+        r_lo = max(0, row - radius)
+        r_hi = min(rows - 1, row + radius)
+        c_lo = max(0, col - radius)
+        c_hi = min(cols - 1, col + radius)
+        for rr in range(r_lo, r_hi + 1):
+            for cc in range(c_lo, c_hi + 1):
+                if not mask[rr, cc]:
+                    continue
+                dist = (rr - row) ** 2 + (cc - col) ** 2
+                candidates.append((rr, cc, dist))
+        if candidates:
+            break
 
-    # Only apply density filter for wider lines; skip for thin features
-    if line_width > 3:
-        width_radius = max(int(round(line_width / 2.0)), 1)
-        local_density = _box_blur(mask.astype(np.float64), width_radius)
-        density_floor = max(0.04, min(0.20, 0.02 * line_width))
-        mask = np.logical_and(mask, local_density >= density_floor)
-    return mask
+    candidates.sort(key=lambda item: item[2])
+    return candidates[:limit]
+
+
+def _label_connected_components(mask):
+    """Label 8-connected components in a binary mask."""
+    rows, cols = mask.shape
+    labels = np.zeros((rows, cols), dtype=np.int32)
+    next_label = 0
+    neighbors = [
+        (-1, -1), (-1, 0), (-1, 1),
+        (0, -1),           (0, 1),
+        (1, -1),  (1, 0),  (1, 1),
+    ]
+
+    for row in range(rows):
+        for col in range(cols):
+            if not mask[row, col] or labels[row, col] != 0:
+                continue
+            next_label += 1
+            queue = deque([(row, col)])
+            labels[row, col] = next_label
+            while queue:
+                rr, cc = queue.popleft()
+                for dr, dc in neighbors:
+                    nr = rr + dr
+                    nc = cc + dc
+                    if (
+                        0 <= nr < rows
+                        and 0 <= nc < cols
+                        and mask[nr, nc]
+                        and labels[nr, nc] == 0
+                    ):
+                        labels[nr, nc] = next_label
+                        queue.append((nr, nc))
+    return labels
+
+
+def _choose_connected_snaps(start, end, skeleton, foreground, snap_radius):
+    """Choose start/end snaps that land on the same foreground component."""
+    labels = _label_connected_components(foreground)
+
+    start_candidates = _candidate_pixels(start, skeleton, snap_radius)
+    end_candidates = _candidate_pixels(end, skeleton, snap_radius)
+
+    if not start_candidates:
+        start_candidates = _candidate_pixels(start, foreground, snap_radius)
+    if not end_candidates:
+        end_candidates = _candidate_pixels(end, foreground, snap_radius)
+
+    best_pair = None
+    best_score = None
+    best_label = 0
+
+    for sr, sc, sdist in start_candidates:
+        component_label = labels[sr, sc]
+        if component_label == 0:
+            continue
+        for er, ec, edist in end_candidates:
+            if labels[er, ec] != component_label:
+                continue
+            score = sdist + edist
+            if best_pair is None or score < best_score:
+                best_pair = ((sr, sc), (er, ec))
+                best_score = score
+                best_label = component_label
+
+    if best_pair is None:
+        snapped_start = start_candidates[0][:2] if start_candidates else None
+        snapped_end = end_candidates[0][:2] if end_candidates else None
+        component = None
+        if snapped_start is not None:
+            component_label = labels[snapped_start[0], snapped_start[1]]
+            if component_label != 0:
+                component = labels == component_label
+        return snapped_start, snapped_end, component
+
+    return best_pair[0], best_pair[1], labels == best_label
+
+
+# =========================================================================
+# Snap helper  (kept from previous version)
+# =========================================================================
 
 
 def _snap_to_foreground(pixel, mask, snap_radius):
+    """Snap a pixel coordinate to the nearest True cell in *mask*."""
     row, col = pixel
     rows, cols = mask.shape
-    if 0 <= row < rows and 0 <= col < cols and mask[row, col]:
-        return pixel
+
+    # Clamp to valid range
+    row = max(0, min(row, rows - 1))
+    col = max(0, min(col, cols - 1))
+
+    if mask[row, col]:
+        return (row, col)
 
     max_radius = max(int(round(snap_radius)), 1)
     best = None
     best_dist = None
     for radius in range(1, max_radius + 1):
-        min_row = max(0, row - radius)
-        max_row = min(rows - 1, row + radius)
-        min_col = max(0, col - radius)
-        max_col = min(cols - 1, col + radius)
-        for rr in range(min_row, max_row + 1):
-            for cc in range(min_col, max_col + 1):
+        r_lo = max(0, row - radius)
+        r_hi = min(rows - 1, row + radius)
+        c_lo = max(0, col - radius)
+        c_hi = min(cols - 1, col + radius)
+        for rr in range(r_lo, r_hi + 1):
+            for cc in range(c_lo, c_hi + 1):
                 if not mask[rr, cc]:
                     continue
                 dist = (rr - row) ** 2 + (cc - col) ** 2
@@ -305,17 +729,9 @@ def _snap_to_foreground(pixel, mask, snap_radius):
     return None
 
 
-def _centerline_cost(mask, score, line_width):
-    width_radius = max(int(round(line_width / 2.0)), 1)
-    center_strength = _box_blur(mask.astype(np.float64), width_radius)
-
-    cost = np.full(mask.shape, 1e6, dtype=np.float64)
-    inside = mask
-    if np.any(inside):
-        center = _normalize01(center_strength[inside])
-        signal = score[inside]
-        cost[inside] = 1.0 + 8.0 * (1.0 - center) ** 2 + 4.0 * (1.0 - signal) ** 2
-    return cost
+# =========================================================================
+# Raster reading helpers  (unchanged)
+# =========================================================================
 
 
 def block_to_array(block, width, height):
@@ -336,91 +752,11 @@ def block_to_array(block, width, height):
             raise ValueError(f"Unexpected bytes per pixel: {bytes_per_pixel}")
         return np.frombuffer(data, dtype=dtype).reshape(height, width).copy()
     except Exception:
-        # Fallback: read pixel by pixel
         arr = np.zeros((height, width), dtype=np.float64)
         for r in range(height):
             for c in range(width):
                 arr[r, c] = block.value(r, c)
         return arr
-
-
-def build_cost_grid(
-    raster_layer,
-    pixel_start,
-    pixel_end,
-    target_color,
-    tolerance,
-    padding=100,
-    settings=None,
-):
-    """Build a cost grid for the region between two pixel coordinates.
-
-    Parameters
-    ----------
-    raster_layer : QgsRasterLayer
-    pixel_start, pixel_end : tuple of (row, col)
-    target_color : QColor
-    tolerance : float
-        Value between 0 and 1.  Lower = stricter color matching.
-    padding : int
-        Extra pixels around the bounding box of the two points.
-
-    Returns
-    -------
-    cost : numpy.ndarray
-        2-D cost grid (low values = likely on the target line).
-    local_start : tuple of (row, col)
-        Start point in cost-grid coordinates.
-    local_end : tuple of (row, col)
-        End point in cost-grid coordinates.
-    offset : tuple of (row_offset, col_offset)
-        Offset of the cost grid's top-left corner in full-raster pixel space.
-    """
-    settings = {**DEFAULT_TRACE_SETTINGS, **(settings or {})}
-
-    rgb_window, offset = _read_window_rgb(raster_layer, pixel_start, pixel_end, padding)
-    local_start = (pixel_start[0] - offset[0], pixel_start[1] - offset[1])
-    local_end = (pixel_end[0] - offset[0], pixel_end[1] - offset[1])
-
-    score = _build_feature_score(rgb_window, settings["mode"], settings["line_width"])
-    foreground_score = _arcscan_foreground_score(
-        score,
-        tolerance,
-        settings["line_width"],
-        settings["gap_closure"],
-    )
-    combined_score = np.maximum(score * 0.65, foreground_score)
-    foreground_mask = _arcscan_foreground_mask(
-        combined_score,
-        tolerance,
-        settings["line_width"],
-        settings["gap_closure"],
-        settings["hole_size"],
-    )
-
-    snap_radius = max(
-        settings["line_width"] * 3 + settings["gap_closure"], 30
-    )
-    snapped_start = _snap_to_foreground(local_start, foreground_mask, snap_radius)
-    snapped_end = _snap_to_foreground(local_end, foreground_mask, snap_radius)
-
-    # Fallback: if snapping fails, use raw click positions and a simpler cost
-    if snapped_start is None or snapped_end is None:
-        snapped_start = snapped_start or local_start
-        snapped_end = snapped_end or local_end
-        # Use score-based cost directly instead of centerline cost
-        cost = _score_to_cost(combined_score, tolerance)
-        cost += _corridor_penalty(
-            cost.shape, snapped_start, snapped_end, settings["corridor_width"]
-        )
-        return cost, snapped_start, snapped_end, offset
-
-    cost = _centerline_cost(foreground_mask, combined_score, settings["line_width"])
-    cost += _corridor_penalty(
-        cost.shape, snapped_start, snapped_end, settings["corridor_width"]
-    )
-
-    return cost, snapped_start, snapped_end, offset
 
 
 def _read_window_rgb(layer, pixel_start, pixel_end, padding):
@@ -435,7 +771,6 @@ def _read_raster_window_rgb(raster_layer, pixel_start, pixel_end, padding):
     full_height = raster_layer.height()
     full_extent = raster_layer.extent()
 
-    # Window in pixel space with padding
     min_row = max(0, min(pixel_start[0], pixel_end[0]) - padding)
     max_row = min(full_height, max(pixel_start[0], pixel_end[0]) + padding + 1)
     min_col = max(0, min(pixel_start[1], pixel_end[1]) - padding)
@@ -444,7 +779,6 @@ def _read_raster_window_rgb(raster_layer, pixel_start, pixel_end, padding):
     win_height = max_row - min_row
     win_width = max_col - min_col
 
-    # Convert pixel window to map extent
     x_res = full_extent.width() / full_width
     y_res = full_extent.height() / full_height
 
@@ -455,7 +789,6 @@ def _read_raster_window_rgb(raster_layer, pixel_start, pixel_end, padding):
 
     win_extent = QgsRectangle(win_xmin, win_ymin, win_xmax, win_ymax)
 
-    # Read raster bands for the window
     band_count = provider.bandCount()
     if band_count < 1:
         raise ValueError("Selected raster layer has no readable bands.")
@@ -488,26 +821,26 @@ def _read_freehand_window_rgb(layer, pixel_start, pixel_end, padding):
     win_height = max_row - min_row
     win_width = max_col - min_col
 
-    # Try fast path: crop to QImage, read raw pixel data via bits()
     try:
-        from qgis.PyQt.QtGui import QImage
         from qgis.PyQt.QtCore import QRect
+        from qgis.PyQt.QtGui import QImage
 
         crop = image.copy(QRect(min_col, min_row, win_width, win_height))
-        # Ensure ARGB32 format for predictable byte layout
         crop = crop.convertToFormat(QImage.Format_ARGB32)
         ptr = crop.bits()
         ptr.setsize(win_height * win_width * 4)
-        arr = np.frombuffer(ptr, dtype=np.uint8).reshape(win_height, win_width, 4).copy()
-        # ARGB32 byte order is B, G, R, A on little-endian
-        rgb = np.stack([arr[:, :, 2], arr[:, :, 1], arr[:, :, 0]], axis=2).astype(
-            np.float64
+        arr = (
+            np.frombuffer(ptr, dtype=np.uint8)
+            .reshape(win_height, win_width, 4)
+            .copy()
         )
+        rgb = np.stack(
+            [arr[:, :, 2], arr[:, :, 1], arr[:, :, 0]], axis=2
+        ).astype(np.float64)
         return rgb, (min_row, min_col)
     except Exception:
         pass
 
-    # Fallback: pixel-by-pixel (slow but safe)
     rgb = np.zeros((win_height, win_width, 3), dtype=np.float64)
     for r in range(win_height):
         for c in range(win_width):
@@ -515,5 +848,4 @@ def _read_freehand_window_rgb(layer, pixel_start, pixel_end, padding):
             rgb[r, c, 0] = pixel_color.red()
             rgb[r, c, 1] = pixel_color.green()
             rgb[r, c, 2] = pixel_color.blue()
-
     return rgb, (min_row, min_col)

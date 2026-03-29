@@ -1,48 +1,58 @@
-"""Unit tests for the core pipeline (no QGIS dependency).
+"""Unit tests for the skeleton-based tracing pipeline (no QGIS dependency).
 
-These tests exercise the pure-numpy functions in cost_raster and pathfinder
+Tests exercise the pure-numpy functions in cost_raster and pathfinder
 using synthetic raster data.
 """
 
 import sys
 import os
+import types
+
 import numpy as np
 
-# Add the plugin root to the path so we can import modules directly
+# ---------------------------------------------------------------------------
+# Stub out qgis so cost_raster can be imported outside QGIS
+# ---------------------------------------------------------------------------
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PLUGIN_ROOT)
-
-# We need to import the internal functions directly since the module-level
-# imports in cost_raster reference qgis.  We work around this by extracting
-# the pure-numpy helpers.
-# ---- monkey-patch a minimal qgis stub so the module can be imported --------
-import types
 
 _qgis = types.ModuleType("qgis")
 _qgis_core = types.ModuleType("qgis.core")
 
 
-class _FakeEnum:
+class _FakeMapLayer:
     RasterLayer = 1
     PluginLayer = 2
 
 
-_qgis_core.QgsMapLayer = _FakeEnum
+class _FakeMessageLog:
+    @staticmethod
+    def logMessage(msg, tag="", level=0):
+        pass
+
+
+_qgis_core.QgsMapLayer = _FakeMapLayer
+_qgis_core.QgsMessageLog = _FakeMessageLog
 _qgis_core.QgsPointXY = lambda x, y: (x, y)
 _qgis_core.QgsRectangle = lambda *a: None
 sys.modules["qgis"] = _qgis
 sys.modules["qgis.core"] = _qgis_core
 
 from cost_raster import (
-    _normalize01,
-    _box_blur,
-    _build_feature_score,
-    _arcscan_foreground_score,
-    _arcscan_foreground_mask,
+    _binarize,
+    _binarize_dark_line,
+    _corridor_half_width,
+    _local_mean,
+    _make_corridor_mask,
+    _morph_cleanup,
+    _rgb_to_luminance,
+    _safe_skeletonize,
+    _skeleton_cost_grid,
+    _soft_dark_line_cost,
     _snap_to_foreground,
-    _centerline_cost,
-    _score_to_cost,
-    _corridor_penalty,
+    _snap_to_best_cost,
+    _disk_structuring_element,
+    _box_filter_threshold,
 )
 from pathfinder import find_path, _find_path_dijkstra
 
@@ -51,8 +61,9 @@ from pathfinder import find_path, _find_path_dijkstra
 # Helpers to create synthetic raster images
 # ---------------------------------------------------------------------------
 
+
 def make_line_image(height, width, row, thickness=2, bg=220, fg=30):
-    """Create an RGB image with a horizontal dark line."""
+    """RGB image with a horizontal dark line."""
     img = np.full((height, width, 3), bg, dtype=np.float64)
     r_start = max(0, row - thickness // 2)
     r_end = min(height, row + thickness // 2 + 1)
@@ -61,7 +72,7 @@ def make_line_image(height, width, row, thickness=2, bg=220, fg=30):
 
 
 def make_diagonal_image(height, width, thickness=3, bg=220, fg=30):
-    """Create an RGB image with a diagonal dark line from top-left to bottom-right."""
+    """RGB image with a diagonal dark line from top-left to bottom-right."""
     img = np.full((height, width, 3), bg, dtype=np.float64)
     for i in range(min(height, width)):
         r_start = max(0, i - thickness // 2)
@@ -74,7 +85,7 @@ def make_diagonal_image(height, width, thickness=3, bg=220, fg=30):
 
 def make_gap_image(height, width, row, thickness=2, gap_col=None, gap_width=6,
                    bg=220, fg=30):
-    """Create an RGB image with a horizontal line that has a gap."""
+    """RGB image with a horizontal line that has a gap."""
     img = make_line_image(height, width, row, thickness, bg, fg)
     if gap_col is None:
         gap_col = width // 2
@@ -86,126 +97,163 @@ def make_gap_image(height, width, row, thickness=2, gap_col=None, gap_width=6,
     return img
 
 
-# ---------------------------------------------------------------------------
-# Tests: _normalize01
-# ---------------------------------------------------------------------------
-
-class TestNormalize01:
-    def test_basic(self):
-        arr = np.array([0, 5, 10], dtype=np.float64)
-        result = _normalize01(arr)
-        assert result[0] == 0.0
-        assert result[2] == 1.0
-        assert abs(result[1] - 0.5) < 1e-9
-
-    def test_constant(self):
-        arr = np.array([5, 5, 5], dtype=np.float64)
-        result = _normalize01(arr)
-        assert np.all(result == 0.0)
+def make_colored_line_image(height, width, row, thickness=4,
+                            bg=(220, 220, 220), fg=(200, 30, 30)):
+    """RGB image with a coloured line (e.g. red pipeline on light background)."""
+    img = np.full((height, width, 3), 0, dtype=np.float64)
+    img[:, :, 0] = bg[0]
+    img[:, :, 1] = bg[1]
+    img[:, :, 2] = bg[2]
+    r_start = max(0, row - thickness // 2)
+    r_end = min(height, row + thickness // 2 + 1)
+    img[r_start:r_end, :, 0] = fg[0]
+    img[r_start:r_end, :, 1] = fg[1]
+    img[r_start:r_end, :, 2] = fg[2]
+    return img
 
 
 # ---------------------------------------------------------------------------
-# Tests: _box_blur
+# Tests: _binarize
 # ---------------------------------------------------------------------------
 
-class TestBoxBlur:
-    def test_zero_radius(self):
-        arr = np.array([[1, 2], [3, 4]], dtype=np.float64)
-        result = _box_blur(arr, 0)
-        np.testing.assert_allclose(result, arr)
+class TestBinarize:
+    def test_exact_match(self):
+        img = make_line_image(50, 100, 25, thickness=4, fg=30, bg=220)
+        target = np.array([30.0, 30.0, 30.0])
+        mask = _binarize(img, target, threshold=10.0)
+        assert mask[25, 50]
+        assert not mask[0, 50]
 
-    def test_uniform(self):
-        arr = np.ones((10, 10), dtype=np.float64) * 5.0
-        result = _box_blur(arr, 2)
-        np.testing.assert_allclose(result, 5.0, atol=1e-9)
+    def test_threshold_controls_width(self):
+        img = make_line_image(50, 100, 25, thickness=4, fg=30, bg=220)
+        target = np.array([30.0, 30.0, 30.0])
+        strict = _binarize(img, target, threshold=5.0)
+        loose = _binarize(img, target, threshold=100.0)
+        assert np.sum(loose) >= np.sum(strict)
+
+    def test_colored_target(self):
+        img = make_colored_line_image(50, 100, 25, thickness=4,
+                                      fg=(200, 30, 30), bg=(220, 220, 220))
+        target = np.array([200.0, 30.0, 30.0])
+        mask = _binarize(img, target, threshold=20.0)
+        assert mask[25, 50], "Should match the red line"
+        assert not mask[0, 50], "Should not match the background"
+
+    def test_output_shape_and_dtype(self):
+        img = np.ones((30, 40, 3), dtype=np.float64) * 128
+        mask = _binarize(img, np.array([0, 0, 0]), threshold=50.0)
+        assert mask.shape == (30, 40)
+        assert mask.dtype == bool
+
+    def test_auto_dark_line_detects_thin_stroke(self):
+        img = np.full((60, 120, 3), 220.0, dtype=np.float64)
+        img[30, 15:105, :] = 40.0
+        mask = _binarize_dark_line(img, tolerance=0.35)
+        assert np.sum(mask[30, 15:105]) > 60
+        assert not mask[0, 0]
+
+    def test_auto_dark_line_handles_soft_background_gradient(self):
+        img = np.zeros((80, 120, 3), dtype=np.float64)
+        gradient = np.linspace(210.0, 240.0, 120)
+        for band in range(3):
+            img[:, :, band] = gradient[np.newaxis, :]
+        img[40, 20:100, :] = 70.0
+        mask = _binarize_dark_line(img, tolerance=0.4)
+        assert np.sum(mask[40, 20:100]) > 50
+
+    def test_auto_dark_line_detects_greenish_line_on_tan(self):
+        img = np.full((70, 140, 3), [226.0, 214.0, 190.0], dtype=np.float64)
+        img[35, 15:125, 0] = 134.0
+        img[35, 15:125, 1] = 144.0
+        img[35, 15:125, 2] = 112.0
+        mask = _binarize_dark_line(img, tolerance=0.32)
+        assert np.sum(mask[35, 15:125]) > 70
+        assert not mask[5, 5]
+
+
+# ---------------------------------------------------------------------------
+# Tests: _morph_cleanup
+# ---------------------------------------------------------------------------
+
+class TestMorphCleanup:
+    def test_removes_isolated_noise(self):
+        mask = np.zeros((50, 50), dtype=bool)
+        mask[10, 10] = True  # single isolated pixel
+        mask[23:27, 10:40] = True  # 4px-wide line (survives opening)
+        cleaned = _morph_cleanup(mask, gap_closure=0)
+        assert not cleaned[10, 10], "Isolated pixel should be removed"
+        assert np.sum(cleaned[23:27, :]) > 0, "Line should survive"
+
+    def test_bridges_small_gap(self):
+        mask = np.zeros((50, 100), dtype=bool)
+        mask[23:27, 10:45] = True  # 4px-wide line segments
+        mask[23:27, 50:90] = True  # 5-pixel gap at cols 45-49
+        closed = _morph_cleanup(mask, gap_closure=4)
+        # Gap should be bridged
+        gap_coverage = np.sum(closed[23:27, 44:51])
+        assert gap_coverage > 0, "Gap closure should bridge the gap"
+
+    def test_empty_mask_survives(self):
+        mask = np.zeros((20, 20), dtype=bool)
+        result = _morph_cleanup(mask, gap_closure=3)
+        assert not np.any(result)
+
+
+# ---------------------------------------------------------------------------
+# Tests: _safe_skeletonize
+# ---------------------------------------------------------------------------
+
+class TestSkeletonize:
+    def test_thick_line_becomes_thin(self):
+        mask = np.zeros((50, 100), dtype=bool)
+        mask[20:30, 10:90] = True  # 10-pixel-wide horizontal band
+        skeleton = _safe_skeletonize(mask)
+        # Skeleton should be much thinner
+        assert np.sum(skeleton) < np.sum(mask)
+        # Skeleton should still span most of the line's length
+        skel_cols = np.any(skeleton, axis=0)
+        assert np.sum(skel_cols[10:90]) > 60, "Skeleton should span most of the line"
+
+    def test_thin_line_preserved(self):
+        mask = np.zeros((50, 100), dtype=bool)
+        mask[25, 10:90] = True  # already 1px thin
+        skeleton = _safe_skeletonize(mask)
+        # Should be roughly the same
+        assert np.sum(skeleton) > 0
+
+    def test_empty_mask(self):
+        mask = np.zeros((20, 20), dtype=bool)
+        skeleton = _safe_skeletonize(mask)
+        assert not np.any(skeleton)
+
+    def test_skeleton_is_subset_of_mask(self):
+        mask = np.zeros((50, 100), dtype=bool)
+        mask[20:30, 10:90] = True
+        skeleton = _safe_skeletonize(mask)
+        assert np.all(skeleton <= mask), "Skeleton should be a subset of the mask"
+
+
+# ---------------------------------------------------------------------------
+# Tests: _skeleton_cost_grid
+# ---------------------------------------------------------------------------
+
+class TestSkeletonCostGrid:
+    def test_cost_hierarchy(self):
+        skeleton = np.zeros((30, 30), dtype=bool)
+        foreground = np.zeros((30, 30), dtype=bool)
+        skeleton[15, 15] = True
+        foreground[14:17, 14:17] = True
+
+        cost = _skeleton_cost_grid(skeleton, foreground)
+        assert cost[15, 15] == 1.0, "Skeleton pixel should have cost 1"
+        assert cost[14, 14] == 50.0, "Foreground pixel should have cost 50"
+        assert np.isinf(cost[0, 0]), "Background pixel should be impassable"
 
     def test_shape_preserved(self):
-        arr = np.random.rand(20, 30)
-        result = _box_blur(arr, 3)
-        assert result.shape == arr.shape
-
-
-# ---------------------------------------------------------------------------
-# Tests: _build_feature_score
-# ---------------------------------------------------------------------------
-
-class TestBuildFeatureScore:
-    def test_dark_line_detected(self):
-        """A dark line on light background should produce high scores on the line."""
-        img = make_line_image(100, 200, row=50, thickness=4)
-        score = _build_feature_score(img, "dark_foreground", line_width=4)
-        # Score on the line should be higher than score on background
-        line_score = np.mean(score[48:53, 50:150])
-        bg_score = np.mean(score[0:20, 50:150])
-        assert line_score > bg_score, (
-            f"Line score {line_score:.3f} should be > background {bg_score:.3f}"
-        )
-
-    def test_light_line_detected(self):
-        """A light line on dark background should be detected in light mode."""
-        img = make_line_image(100, 200, row=50, thickness=4, bg=30, fg=220)
-        score = _build_feature_score(img, "light_foreground", line_width=4)
-        line_score = np.mean(score[48:53, 50:150])
-        bg_score = np.mean(score[0:20, 50:150])
-        assert line_score > bg_score
-
-    def test_auto_mode_picks_minority(self):
-        """Auto mode should detect the dark line as foreground (it's the minority)."""
-        img = make_line_image(100, 200, row=50, thickness=4)
-        score = _build_feature_score(img, "auto_foreground", line_width=4)
-        line_score = np.mean(score[48:53, 50:150])
-        bg_score = np.mean(score[0:20, 50:150])
-        assert line_score > bg_score
-
-    def test_output_range(self):
-        """Score should be clipped to [0, 1]."""
-        img = make_line_image(100, 200, row=50)
-        score = _build_feature_score(img, "dark_foreground")
-        assert np.all(score >= 0.0)
-        assert np.all(score <= 1.0)
-
-
-# ---------------------------------------------------------------------------
-# Tests: _arcscan_foreground_mask
-# ---------------------------------------------------------------------------
-
-class TestForegroundMask:
-    def test_mask_covers_line(self):
-        """Foreground mask should include pixels on the dark line."""
-        img = make_line_image(100, 200, row=50, thickness=4)
-        score = _build_feature_score(img, "dark_foreground", line_width=4)
-        mask = _arcscan_foreground_mask(score, tolerance=0.20, line_width=4,
-                                        gap_closure=4, hole_size=4)
-        line_coverage = np.mean(mask[48:53, 50:150])
-        assert line_coverage > 0.3, (
-            f"Line coverage {line_coverage:.3f} is too low — mask not detecting the line"
-        )
-
-    def test_background_mostly_excluded(self):
-        """Background should have low mask coverage."""
-        img = make_line_image(100, 200, row=50, thickness=4)
-        score = _build_feature_score(img, "dark_foreground", line_width=4)
-        mask = _arcscan_foreground_mask(score, tolerance=0.20, line_width=4,
-                                        gap_closure=4, hole_size=4)
-        bg_coverage = np.mean(mask[0:20, 50:150])
-        assert bg_coverage < 0.3, (
-            f"Background coverage {bg_coverage:.3f} is too high"
-        )
-
-    def test_gap_closure_bridges_gap(self):
-        """Gap closure should bridge a small gap in the line."""
-        img = make_gap_image(100, 200, row=50, thickness=4, gap_width=6)
-        score = _build_feature_score(img, "dark_foreground", line_width=4)
-        # Without gap closure
-        mask_no_gap = _arcscan_foreground_mask(score, tolerance=0.30, line_width=4,
-                                               gap_closure=0, hole_size=0)
-        # With gap closure
-        mask_gap = _arcscan_foreground_mask(score, tolerance=0.30, line_width=4,
-                                            gap_closure=6, hole_size=4)
-        gap_region = mask_gap[48:53, 95:105]
-        gap_region_no = mask_no_gap[48:53, 95:105]
-        # Gap closure version should have more coverage in the gap region
-        assert np.mean(gap_region) >= np.mean(gap_region_no)
+        s = np.zeros((25, 35), dtype=bool)
+        f = np.zeros((25, 35), dtype=bool)
+        cost = _skeleton_cost_grid(s, f)
+        assert cost.shape == (25, 35)
 
 
 # ---------------------------------------------------------------------------
@@ -216,86 +264,27 @@ class TestSnapToForeground:
     def test_already_on_foreground(self):
         mask = np.zeros((50, 50), dtype=bool)
         mask[25, 25] = True
-        result = _snap_to_foreground((25, 25), mask, 10)
-        assert result == (25, 25)
+        assert _snap_to_foreground((25, 25), mask, 10) == (25, 25)
 
     def test_snaps_to_nearest(self):
         mask = np.zeros((50, 50), dtype=bool)
         mask[25, 25] = True
-        result = _snap_to_foreground((25, 28), mask, 10)
-        assert result == (25, 25)
+        assert _snap_to_foreground((25, 28), mask, 10) == (25, 25)
 
     def test_returns_none_outside_radius(self):
         mask = np.zeros((50, 50), dtype=bool)
         mask[25, 25] = True
-        result = _snap_to_foreground((0, 0), mask, 5)
-        assert result is None
+        assert _snap_to_foreground((0, 0), mask, 5) is None
 
     def test_empty_mask(self):
         mask = np.zeros((50, 50), dtype=bool)
-        result = _snap_to_foreground((25, 25), mask, 10)
-        assert result is None
+        assert _snap_to_foreground((25, 25), mask, 10) is None
 
-
-# ---------------------------------------------------------------------------
-# Tests: _centerline_cost
-# ---------------------------------------------------------------------------
-
-class TestCenterlineCost:
-    def test_center_cheaper_than_edge(self):
-        """Center of a wide foreground region should have lower cost than edges."""
+    def test_clamps_out_of_bounds(self):
         mask = np.zeros((50, 50), dtype=bool)
-        mask[20:30, :] = True  # 10-pixel wide horizontal band
-        score = np.zeros((50, 50), dtype=np.float64)
-        score[20:30, :] = 0.8
-        cost = _centerline_cost(mask, score, line_width=10)
-        center_cost = cost[25, 25]
-        edge_cost = cost[20, 25]
-        assert center_cost < edge_cost, (
-            f"Center cost {center_cost:.1f} should be < edge cost {edge_cost:.1f}"
-        )
-
-    def test_background_very_expensive(self):
-        mask = np.zeros((50, 50), dtype=bool)
-        mask[25, 25] = True
-        score = np.zeros((50, 50))
-        score[25, 25] = 1.0
-        cost = _centerline_cost(mask, score, line_width=4)
-        assert cost[0, 0] > 1000, "Background cost should be very high"
-
-
-# ---------------------------------------------------------------------------
-# Tests: _score_to_cost
-# ---------------------------------------------------------------------------
-
-class TestScoreToCost:
-    def test_high_score_low_cost(self):
-        score = np.array([[0.8, 0.1]])
-        cost = _score_to_cost(score, tolerance=0.5)
-        assert cost[0, 0] < cost[0, 1]
-
-    def test_minimum_cost(self):
-        score = np.array([[1.0]])
-        cost = _score_to_cost(score, tolerance=0.5)
-        assert cost[0, 0] >= 0.001
-
-
-# ---------------------------------------------------------------------------
-# Tests: _corridor_penalty
-# ---------------------------------------------------------------------------
-
-class TestCorridorPenalty:
-    def test_no_penalty_inside(self):
-        penalty = _corridor_penalty((50, 50), (25, 0), (25, 49), corridor_width=10)
-        assert penalty[25, 25] == 0.0
-
-    def test_penalty_outside(self):
-        penalty = _corridor_penalty((50, 50), (25, 0), (25, 49), corridor_width=5)
-        assert penalty[0, 25] > 0.0
-
-    def test_same_point_no_crash(self):
-        penalty = _corridor_penalty((50, 50), (25, 25), (25, 25), corridor_width=10)
-        assert np.all(penalty == 0.0)
+        mask[0, 0] = True
+        result = _snap_to_foreground((-5, -5), mask, 20)
+        assert result == (0, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -304,7 +293,6 @@ class TestCorridorPenalty:
 
 class TestPathfinder:
     def test_straight_line_path(self):
-        """On a uniform cost grid, path should exist and connect start to end."""
         cost = np.ones((50, 50), dtype=np.float64)
         path = find_path(cost, (0, 0), (49, 49))
         assert path is not None
@@ -312,22 +300,13 @@ class TestPathfinder:
         assert path[-1] == (49, 49)
 
     def test_follows_cheap_corridor(self):
-        """Path should prefer the low-cost corridor."""
         cost = np.full((50, 50), 100.0, dtype=np.float64)
-        cost[25, :] = 1.0  # cheap horizontal corridor
+        cost[25, :] = 1.0
         path = find_path(cost, (25, 0), (25, 49))
         assert path is not None
         rows = [p[0] for p in path]
-        # Most of the path should stay on row 25
         on_corridor = sum(1 for r in rows if r == 25)
         assert on_corridor > len(path) * 0.8
-
-    def test_no_path_blocked(self):
-        """If there's an impassable wall, path should still find a way around
-        (costs are finite) or return None if truly blocked."""
-        cost = np.ones((10, 10), dtype=np.float64)
-        path = _find_path_dijkstra(cost, (0, 0), (9, 9))
-        assert path is not None
 
     def test_dijkstra_matches_start_end(self):
         cost = np.ones((20, 20), dtype=np.float64)
@@ -337,88 +316,198 @@ class TestPathfinder:
 
 
 # ---------------------------------------------------------------------------
-# Integration test: full pipeline on synthetic image
+# Integration: full skeleton pipeline on synthetic images
 # ---------------------------------------------------------------------------
 
 class TestFullPipeline:
-    def test_dark_line_trace(self):
-        """End-to-end: create synthetic image → score → mask → cost → pathfind."""
-        img = make_line_image(100, 200, row=50, thickness=4)
-        score = _build_feature_score(img, "dark_foreground", line_width=4)
-        fg_score = _arcscan_foreground_score(score, 0.20, 4, 4)
-        combined = np.maximum(score * 0.65, fg_score)
-        mask = _arcscan_foreground_mask(combined, 0.20, 4, 4, 4)
+    def _run_pipeline(self, img, target_rgb, tolerance_pct=20, gap_closure=3):
+        """Run the full pipeline and return (path, skeleton, foreground)."""
+        threshold = (tolerance_pct / 100.0) * 255.0
+        foreground = _binarize(img, np.array(target_rgb, dtype=np.float64), threshold)
+        foreground = _morph_cleanup(foreground, gap_closure)
+        skeleton = _safe_skeletonize(foreground)
+        return skeleton, foreground
 
-        start = (50, 10)
-        end = (50, 190)
+    def test_dark_line_on_white(self):
+        img = make_line_image(100, 200, row=50, thickness=6)
+        skeleton, fg = self._run_pipeline(img, [30, 30, 30])
 
-        snapped_start = _snap_to_foreground(start, mask, 30)
-        snapped_end = _snap_to_foreground(end, mask, 30)
-        assert snapped_start is not None, "Start should snap to the line"
-        assert snapped_end is not None, "End should snap to the line"
+        assert np.any(skeleton), "Skeleton should have pixels"
 
-        cost = _centerline_cost(mask, combined, 4)
-        path = find_path(cost, snapped_start, snapped_end)
-        assert path is not None, "Should find a path along the line"
-        assert len(path) > 10, "Path should have multiple points"
+        start = _snap_to_foreground((50, 10), skeleton, 30)
+        end = _snap_to_foreground((50, 190), skeleton, 30)
+        assert start is not None, "Start should snap to skeleton"
+        assert end is not None, "End should snap to skeleton"
 
-        # Path should stay near row 50 (within the feature score halo)
+        cost = _skeleton_cost_grid(skeleton, fg)
+        path = find_path(cost, start, end)
+        assert path is not None, "Should find a path"
+        assert len(path) > 50, "Path should span most of the line"
+
+        # Path should stay near row 50
         rows = [p[0] for p in path]
         assert all(40 <= r <= 60 for r in rows), (
-            f"Path deviated from the line: rows {min(rows)}-{max(rows)}"
+            f"Path deviated: rows {min(rows)}-{max(rows)}"
         )
 
-    def test_diagonal_line_trace(self):
-        """Diagonal line should also trace successfully."""
-        img = make_diagonal_image(100, 100, thickness=4)
-        score = _build_feature_score(img, "dark_foreground", line_width=4)
-        fg_score = _arcscan_foreground_score(score, 0.20, 4, 4)
-        combined = np.maximum(score * 0.65, fg_score)
-        mask = _arcscan_foreground_mask(combined, 0.20, 4, 4, 4)
+    def test_colored_line(self):
+        img = make_colored_line_image(100, 200, row=50, thickness=6,
+                                      fg=(200, 30, 30), bg=(220, 220, 220))
+        skeleton, fg = self._run_pipeline(img, [200, 30, 30])
 
-        start = (10, 10)
-        end = (90, 90)
+        start = _snap_to_foreground((50, 10), skeleton, 30)
+        end = _snap_to_foreground((50, 190), skeleton, 30)
+        assert start is not None
+        assert end is not None
 
-        snapped_start = _snap_to_foreground(start, mask, 30)
-        snapped_end = _snap_to_foreground(end, mask, 30)
-        assert snapped_start is not None
-        assert snapped_end is not None
-
-        cost = _centerline_cost(mask, combined, 4)
-        path = find_path(cost, snapped_start, snapped_end)
+        cost = _skeleton_cost_grid(skeleton, fg)
+        path = find_path(cost, start, end)
         assert path is not None
-        assert len(path) > 10
+        assert len(path) > 50
 
-    def test_gap_trace_with_closure(self):
-        """A line with a gap should still trace end-to-end with gap closure."""
-        img = make_gap_image(100, 200, row=50, thickness=4, gap_width=6)
-        score = _build_feature_score(img, "dark_foreground", line_width=4)
-        fg_score = _arcscan_foreground_score(score, 0.30, 4, 6)
-        combined = np.maximum(score * 0.65, fg_score)
-        mask = _arcscan_foreground_mask(combined, 0.30, 4, 6, 4)
+    def test_diagonal_line(self):
+        img = make_diagonal_image(100, 100, thickness=5)
+        skeleton, fg = self._run_pipeline(img, [30, 30, 30])
 
-        start = (50, 10)
-        end = (50, 190)
+        start = _snap_to_foreground((10, 10), skeleton, 30)
+        end = _snap_to_foreground((90, 90), skeleton, 30)
+        assert start is not None
+        assert end is not None
 
-        snapped_start = _snap_to_foreground(start, mask, 30)
-        snapped_end = _snap_to_foreground(end, mask, 30)
-        assert snapped_start is not None
-        assert snapped_end is not None
+        cost = _skeleton_cost_grid(skeleton, fg)
+        path = find_path(cost, start, end)
+        assert path is not None
+        assert len(path) > 20
 
-        cost = _centerline_cost(mask, combined, 4)
-        path = find_path(cost, snapped_start, snapped_end)
+    def test_gap_closure(self):
+        img = make_gap_image(100, 200, row=50, thickness=6, gap_width=5)
+        # Without gap closure the skeleton may be disconnected
+        skeleton_no_gap, fg_no_gap = self._run_pipeline(img, [30, 30, 30], gap_closure=0)
+        # With gap closure it should connect
+        skeleton_gap, fg_gap = self._run_pipeline(img, [30, 30, 30], gap_closure=4)
+
+        start = _snap_to_foreground((50, 10), skeleton_gap, 30)
+        end = _snap_to_foreground((50, 190), skeleton_gap, 30)
+        assert start is not None
+        assert end is not None
+
+        cost = _skeleton_cost_grid(skeleton_gap, fg_gap)
+        path = find_path(cost, start, end)
         assert path is not None, "Gap closure should allow tracing across the gap"
 
-    def test_fallback_on_empty_mask(self):
-        """When mask is empty, _score_to_cost fallback should still produce a
-        usable cost grid for pathfinding."""
-        # Uniform gray — no features to detect
-        img = np.full((50, 50, 3), 128.0, dtype=np.float64)
-        score = _build_feature_score(img, "auto_foreground", line_width=4)
-        # Use _score_to_cost directly (the fallback path)
-        cost = _score_to_cost(score, tolerance=0.50)
+    def test_fallback_on_no_features(self):
+        """When no features match, no path should be invented through whitespace."""
+        img = np.full((50, 50, 3), 200.0, dtype=np.float64)
+        target = np.array([30.0, 30.0, 30.0])
+        threshold = 0.10 * 255.0  # very strict — nothing matches
+        fg = _binarize(img, target, threshold)
+        fg = _morph_cleanup(fg, 0)
+        skeleton = _safe_skeletonize(fg)
+
+        assert not np.any(skeleton), "No skeleton expected on uniform image"
+
+        cost = _skeleton_cost_grid(skeleton, fg)
         path = find_path(cost, (5, 5), (45, 45))
-        assert path is not None, "Fallback cost should still allow pathfinding"
+        assert path is None, "Should not route through pure background"
+
+    def test_centerline_preference(self):
+        """Path should follow the skeleton (centerline) even when foreground
+        pixels provide a shorter geometric path along the edge."""
+        mask = np.zeros((50, 100), dtype=bool)
+        mask[20:30, 10:90] = True  # 10px wide band
+        skeleton = _safe_skeletonize(mask)
+
+        cost = _skeleton_cost_grid(skeleton, mask)
+
+        # Find path from left to right through the band
+        start = _snap_to_foreground((25, 10), skeleton, 10)
+        end = _snap_to_foreground((25, 89), skeleton, 10)
+        assert start is not None
+        assert end is not None
+
+        path = find_path(cost, start, end)
+        assert path is not None
+
+        # Count how many path points are on the skeleton
+        on_skeleton = sum(1 for r, c in path if skeleton[r, c])
+        total = len(path)
+        ratio = on_skeleton / total
+        assert ratio > 0.7, (
+            f"Only {ratio:.0%} of path on skeleton — should prefer centerline"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Tests: utility functions
+# ---------------------------------------------------------------------------
+
+class TestDiskStructuringElement:
+    def test_radius_1(self):
+        se = _disk_structuring_element(1)
+        assert se.shape == (3, 3)
+        # Corners should be False for a disk
+        assert not se[0, 0]
+        assert se[1, 1]
+
+    def test_radius_2(self):
+        se = _disk_structuring_element(2)
+        assert se.shape == (5, 5)
+        assert se[2, 2]
+
+
+class TestBoxFilterThreshold:
+    def test_basic(self):
+        mask = np.zeros((20, 20), dtype=bool)
+        mask[10, 10] = True
+        result = _box_filter_threshold(mask, 1, 0.1)
+        # Should spread slightly around the pixel
+        assert np.sum(result) >= 1
+
+
+class TestDarkLineHelpers:
+    def test_rgb_to_luminance_shape(self):
+        rgb = np.ones((10, 15, 3), dtype=np.float64) * 128.0
+        gray = _rgb_to_luminance(rgb)
+        assert gray.shape == (10, 15)
+
+    def test_local_mean_preserves_uniform_image(self):
+        gray = np.full((20, 20), 150.0, dtype=np.float64)
+        mean = _local_mean(gray, radius=4)
+        assert np.allclose(mean, 150.0)
+
+    def test_soft_dark_line_cost_follows_greenish_stroke(self):
+        img = np.full((90, 160, 3), [226.0, 214.0, 190.0], dtype=np.float64)
+        img[45, 20:140, 0] = 134.0
+        img[45, 20:140, 1] = 144.0
+        img[45, 20:140, 2] = 112.0
+
+        cost = _soft_dark_line_cost(img, (45, 20), (45, 139), tolerance=0.3, gap_closure=2)
+        start = _snap_to_best_cost((45, 20), cost, 20)
+        end = _snap_to_best_cost((45, 139), cost, 20)
+
+        assert start is not None
+        assert end is not None
+
+        path = find_path(cost, start, end)
+        assert path is not None
+        rows = [r for r, _c in path]
+        assert max(abs(r - 45) for r in rows) <= 8
+
+
+class TestCorridorMask:
+    def test_contains_segment_endpoints(self):
+        mask = _make_corridor_mask((60, 60), (10, 10), (50, 45), half_width=8)
+        assert mask[10, 10]
+        assert mask[50, 45]
+
+    def test_excludes_distant_pixels(self):
+        mask = _make_corridor_mask((80, 80), (20, 20), (20, 60), half_width=6)
+        assert not mask[60, 60]
+
+    def test_width_scales_with_segment_length(self):
+        short_width = _corridor_half_width((10, 10), (20, 20), 0)
+        long_width = _corridor_half_width((10, 10), (100, 100), 0)
+        assert long_width > short_width
 
 
 # ---------------------------------------------------------------------------
@@ -429,16 +518,17 @@ def run_all():
     import traceback
 
     test_classes = [
-        TestNormalize01,
-        TestBoxBlur,
-        TestBuildFeatureScore,
-        TestForegroundMask,
+        TestBinarize,
+        TestMorphCleanup,
+        TestSkeletonize,
+        TestSkeletonCostGrid,
         TestSnapToForeground,
-        TestCenterlineCost,
-        TestScoreToCost,
-        TestCorridorPenalty,
         TestPathfinder,
         TestFullPipeline,
+        TestDiskStructuringElement,
+        TestBoxFilterThreshold,
+        TestDarkLineHelpers,
+        TestCorridorMask,
     ]
 
     total = 0
